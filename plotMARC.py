@@ -2,10 +2,11 @@
 import argparse
 import csv
 import numpy as np
-import os
 import re
 
+from collections import Counter
 from datetime import datetime
+from pathlib import Path
 from pymarc import MARCReader
 from matplotlib import pyplot as plt
 from matplotlib.ticker import StrMethodFormatter
@@ -64,22 +65,20 @@ def get_dates(record):
     return None
 
 
-def marc_extract():
+def marc_extract(filenames, args):
     """
     Extract identifier categories and year of publication histogram data
-    from local MARC records.
+    from each MARC file in one pass.
     """
     # A: ISBN, B: LCCN, C: OCLC
-    categories = [0] * 8
-    dates = {0: 0, BIN_EARLY: 0}
     thisyear = datetime.now().year
     i = 0
 
-    for f in os.listdir():
-        if not f.endswith('.mrc'):
-            continue
-        print(f)
-        with open(f, 'rb') as marcdata:
+    for filename in filenames:
+        categories = [0] * 8
+        dates = {0: 0, BIN_EARLY: 0}
+        print(filename)
+        with open(filename, 'rb') as marcdata:
             records = MARCReader(marcdata, to_unicode=True, permissive=True, hide_utf8_warnings=args.quiet)
             for record in records:
                 if not record:
@@ -115,7 +114,7 @@ def marc_extract():
                 i += 1
                 if args.debug and i > LIMIT:
                     break
-    return categories, dates
+        yield filename, categories, dates
 
 
 def tsv_import(filename):
@@ -196,7 +195,9 @@ def plot(name, categories, dates, values=True, other=True, scale=1):
 
     # Draw an Other/No ID circle, if there are any
     if other and categories[0] > 0:
-        noid = categories[0] / sum(categories[1:])
+        # A single file may have no identifiers even if the collection has some.
+        identified = sum(categories[1:])
+        noid = categories[0] / identified if identified else 1
         r = np.sqrt(noid / np.pi)
         x, y = (0.8 + r, -0.2)
         ax_ids.annotate(formatter(categories[0]), xy=(min(2, x), max(-0.5, y)))
@@ -224,6 +225,7 @@ def plot(name, categories, dates, values=True, other=True, scale=1):
     outfile = f'{name}.png'
     print(f'Writing image output to "{outfile}"')
     plt.savefig(outfile)
+    plt.close(fig)
 
 
 def summarise_records(name, cats):
@@ -254,36 +256,54 @@ def summarise_records(name, cats):
         print()
 
 
-if __name__ == '__main__':
+def report(name, categories, dates, args):
+    output_tsv(name, categories, dates)
+    summarise_records(name, categories)
+    plot(name, categories, dates, values=not args.no_values, other=not args.no_other, scale=args.scale)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=ABOUT, allow_abbrev=True)
     parser.add_argument('--debug', '-d', help='Turn on debug output', action='store_true')
     parser.add_argument('--quiet', '-q', help='Suppress pymarc reader warnings', action='store_true')
     parser.add_argument('--title', '-t', help='Title')
-    parser.add_argument('--import', '-i', help='Import data from tsv', dest='import_')
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument('filename', nargs='?', type=Path, help='Process just this MARC file')
+    source.add_argument('--import', '-i', help='Import data from tsv', dest='import_')
+    source.add_argument('--per-file', action='store_true', help='Also report each .mrc file separately')
     parser.add_argument('--no-values', help='Suppress values on Venn diagram', action='store_true')
     parser.add_argument('--no-other', help='Suppress Other/No-ID circle on Venn diagram', action='store_true')
     parser.add_argument('--scale', '-s', help='Scale factor (area)', type=float, default=1.0)
-    args = parser.parse_args()
-
-    # Default name
-    name = os.path.basename(os.getcwd()).title()
+    args = parser.parse_args(argv)
 
     if args.import_:
         print(f"Import data from {args.import_}...")
         name, categories, dates = tsv_import(args.import_)
+        report(args.title or name, categories, dates, args)
+        return
+
+    if args.filename:
+        if not args.filename.is_file():
+            parser.error(f'Not a file: {args.filename}')
+        filenames = [args.filename]
+        name = args.title or args.filename.stem
     else:
-        print("Extract data from MARC records...")
-        categories, dates = marc_extract()
+        filenames = sorted(path for path in Path('.').glob('*.mrc') if path.is_file())
+        if not filenames:
+            parser.error('No .mrc files found in the current directory')
+        name = args.title or Path.cwd().name.title()
 
-    if args.title:
-        name = args.title
+    print("Extract data from MARC records...")
+    categories = [0] * 8
+    dates = Counter()
+    for filename, counts, years in marc_extract(filenames, args):
+        if args.per_file:
+            report(f'{name} - {filename.stem}', counts, years, args)
+        categories = [a + b for a, b in zip(categories, counts)]
+        dates.update(years)
+    report(name, categories, dates, args)
 
-    # Output tsv data to STDOUT:
-    output_tsv(name, categories, dates)
 
-    # Output a summary of total records and identifiers found:
-    summarise_records(name, categories)
-
-    # Output plot to <name>.png
-    plot(name, categories, dates, values=not args.no_values, other=not args.no_other, scale=args.scale)
+if __name__ == '__main__':
+    main()
 
